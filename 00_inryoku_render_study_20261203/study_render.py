@@ -1,4 +1,4 @@
-"""Entry point ONLY for the separate, access-code protected Render study."""
+"""Entry point ONLY for the separate Render study (optional access code)."""
 import asyncio
 import base64
 import binascii
@@ -25,7 +25,7 @@ os.environ.update(THESIS_STUDY_SEARCH_LOCK='0', THESIS_STUDY_DATA_FILE='',
 from src.main import app as engine
 
 ACCESS = os.environ.get('STUDY_ACCESS_CODE', '')
-if len(ACCESS) < 16:
+if ACCESS and len(ACCESS) < 16:
     raise RuntimeError('Set STUDY_ACCESS_CODE to at least 16 characters')
 if not os.getenv('GEMINI_API_KEY', '').strip():
     raise RuntimeError('Set GEMINI_API_KEY')
@@ -55,6 +55,8 @@ def purge():
 
 
 def authorized(request):
+    if not ACCESS:
+        return True
     try:
         scheme, encoded = request.headers.get('authorization','').split(' ',1)
         if scheme.lower() != 'basic':
@@ -68,7 +70,7 @@ def authorized(request):
 def same_origin(request):
     origin = request.headers.get('origin')
     if not origin:
-        return True  # non-browser clients still need access code + opaque session token
+        return True  # non-browser clients still need an opaque session token for session APIs
     try:
         p = urlsplit(origin)
         expected = os.getenv('RENDER_EXTERNAL_HOSTNAME') or request.headers.get('host','')
