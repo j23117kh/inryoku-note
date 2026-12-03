@@ -14,8 +14,6 @@ from fastapi.staticfiles import StaticFiles
 from src.config import (
     STATIC_DIR,
     UI_FILE,
-    SUPERSEDE_CANDIDATES,
-    SUPERSEDE_MIN_SIM,
 )
 
 from src.data_manager import (
@@ -173,10 +171,6 @@ async def save_memo(
         ""
     ).strip()
 
-    # Never apply AI-generated revisions without a subsequent /api/confirm.
-    # Ignore legacy clients that still send auto_apply=true.
-    auto_apply = False
-
     if not content:
 
         return {
@@ -205,76 +199,11 @@ async def save_memo(
 
     now = datetime.datetime.now()
 
-    # =========================
-    # 更新候補
-    # =========================
-
-    pool = live_memos(memos)
-
-    superseded_by = superseded_map(
-        pool
-    )
-
-    active = [
-        memo
-        for memo in pool
-        if (
-            "vector" in memo
-            and memo["id"]
-            not in superseded_by
-            and not _same_memo_body(memo.get("content", ""), content)
-        )
-    ]
-
-    candidates = []
-
-    if active:
-
-        similarities = (
-            np.array(
-                [
-                    memo["vector"]
-                    for memo in active
-                ]
-            )
-            @ vector
-        )
-
-        indices = np.argsort(
-            -similarities
-        )[
-            :SUPERSEDE_CANDIDATES
-        ]
-
-        for index in indices:
-
-            if (
-                similarities[index]
-                >= SUPERSEDE_MIN_SIM
-            ):
-
-                candidates.append(
-                    active[index]
-                )
-
-    # =========================
-    # Geminiによる解析
-    # =========================
-
-    event_date, suggestions = (
-        analyze_memo(
-            content,
-            now.date().isoformat(),
-            candidates,
-        )
-    )
-
-    # Defense in depth: only non-duplicate candidates may be proposed.
-    candidate_ids = {memo["id"] for memo in candidates}
-    suggestions = [
-        item for item in suggestions
-        if isinstance(item, dict) and item.get("id") in candidate_ids
-    ]
+    # Study build: extract the event date only. Relation proposals must come
+    # exclusively from /api/auto-relation-suggest and /api/thought-links.
+    # Supplying no legacy candidates prevents double classification of pairs.
+    event_date, _ = analyze_memo(content, now.date().isoformat(), [])
+    suggestions = []
 
     # =========================
     # 新メモ
@@ -317,42 +246,6 @@ async def save_memo(
 
     save_memos(memos)
 
-    # =========================
-    # 提案情報
-    # =========================
-
-    by_id = {
-        memo["id"]: memo
-        for memo in memos
-    }
-
-    proposals = []
-
-    for suggestion in suggestions:
-
-        memo = by_id[
-            suggestion["id"]
-        ]
-
-        proposals.append(
-            {
-                "id":
-                    suggestion["id"],
-
-                "reason":
-                    suggestion["reason"],
-
-                "date":
-                    memo["date"],
-
-                "title":
-                    memo["title"],
-
-                "content":
-                    memo["content"][:120],
-            }
-        )
-
     return {
 
         "status":
@@ -367,8 +260,7 @@ async def save_memo(
         "applied": False,
         "auto_applied": False,  # legacy client compatibility
 
-        "proposals":
-            proposals,
+        "proposals": [],
     }
 
 
@@ -381,101 +273,12 @@ async def confirm(
     request: Request
 ):
 
-    data = await request.json()
-
-    memo_id = data.get(
-        "id"
-    )
-
-    # A confirmation request is an explicit user action. Reject malformed
-    # inputs rather than treating strings as character sets or silently
-    # accepting unknown/deleted/future parents.
-    raw_accept = data.get("accept", [])
-    if not isinstance(raw_accept, list) or any(
-        not isinstance(item, str) or not item for item in raw_accept
-    ):
-        return JSONResponse(
-            status_code=400,
-            content={"status": "error", "message": "accept はメモIDの配列で指定してください。"},
-        )
-    accept = set(raw_accept)
-
-    memos = load_memos()
-
-    for memo in memos:
-
-        if memo["id"] != memo_id:
-            continue
-
-        allowed = {
-            item["id"]
-            for item in (memo.get("suggested") or [])
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        }
-        if not accept <= allowed:
-            return JSONResponse(
-                status_code=400,
-                content={"status": "error", "message": "承認対象に未提案のメモが含まれています。"},
-            )
-
-        chosen = accept
-        by_id = {item["id"]: item for item in memos}
-        # validate_link checks existence, deleted state, chronology and the
-        # entire combined directed graph (supersedes + thought_links).
-        from src.thought_links import validate_link
-        try:
-            for old_id in sorted(chosen):
-                validate_link(memos, memo_id, old_id, "revision")
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
-        duplicates = [
-            old_id for old_id in chosen
-            if old_id in by_id
-            and _same_memo_body(memo.get("content", ""), by_id[old_id].get("content", ""))
-        ]
-        if duplicates:
-            return {
-                "status": "error",
-                "message": "本文が同じメモは修正・更新として承認できません。",
-            }
-
-        new_supersedes = sorted(
-            list(set(memo.get("supersedes", [])) | chosen)
-        )
-
-        if not is_safe_from_cycles(memos, memo_id, new_supersedes):
-            return {
-                "status": "error",
-                "message": "循環参照が発生するため、この更新は承認できません。"
-            }
-
-        # An accepted revision must have one authoritative representation in
-        # both stored fields. The graph falls back to legacy supersedes-only
-        # records, but new approvals always persist the matching thought link.
-        # Validation (including combined-graph cycles) ran above for every ID.
-        for old_id in sorted(chosen):
-            set_link(memos, memo_id, old_id, "revision")
-
-        memo["supersedes"] = new_supersedes
-        memo["suggested"] = []
-
-        save_memos(memos)
-
-        return {
-            "status":
-                "success",
-
-            "supersedes":
-                memo["supersedes"],
-        }
-
-    return {
-        "status":
-            "error",
-
-        "message":
-            "メモが見つかりません",
-    }
+    # Reject stale clients as well: a legacy approval must never replace an
+    # already approved typed relationship in this study build.
+    return JSONResponse(status_code=410, content={
+        "status": "error",
+        "message": "従来の更新提案は終了しました。Gemma 4の思考関係提案を使用してください。",
+    })
 
 
 # =========================
